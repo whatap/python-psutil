@@ -321,6 +321,30 @@ static PyObject *psutil_swap_memory(PyObject *self, PyObject *args) {
             );
 }
 
+/*
+ * (total, free) in bytes as on the "total" line of `swapinfo -t`: device and
+ * file system swap plus pseudo-swap (memory). swap_memory() above only has
+ * the devices.
+ */
+static PyObject *psutil_swap_total(PyObject *self, PyObject *args) {
+    struct pst_static pst;
+    struct pst_vminfo psv;
+
+    if (pstat_getstatic(&pst, sizeof(pst), (size_t)1, 0) == -1) {
+        PyErr_SetString(PyExc_RuntimeError, "pstat_getstatic failed");
+        return NULL;
+    }
+    if (pstat_getvminfo(&psv, sizeof(psv), (size_t)1, 0) == -1) {
+        PyErr_SetString(PyExc_RuntimeError, "pstat_getvminfo failed");
+        return NULL;
+    }
+    return Py_BuildValue(
+            "KK",
+            ((unsigned long long)psv.psv_swapspc_max + (unsigned long long)psv.psv_swapmem_max) * (unsigned long long)pst.page_size,
+            ((unsigned long long)psv.psv_swapspc_cnt + (unsigned long long)psv.psv_swapmem_cnt) * (unsigned long long)pst.page_size
+            );
+}
+
 static PyObject *psutil_boot_time(PyObject *self, PyObject *args) {
     struct pst_static pst;
 
@@ -769,6 +793,32 @@ static PyObject* psutil_proc_total_info (PyObject* self, PyObject* args) {
     return Py_BuildValue("(iii)", ret, total_threads, defunct_processes);
 }
 
+/*
+ * uid -> user name cache for one process scan. getpwuid() goes through the
+ * name service for every call and most processes share a few uids. The cache
+ * lives on the caller's stack, so a renamed user shows up on the next scan.
+ */
+#define UID_CACHE_SIZE 64
+struct uid_cache {
+    int used[UID_CACHE_SIZE];
+    uid_t uid[UID_CACHE_SIZE];
+    char name[UID_CACHE_SIZE][32];
+};
+
+static const char *psutil_uid_name(struct uid_cache *cache, uid_t uid) {
+    unsigned int slot = (unsigned int)uid % UID_CACHE_SIZE;
+    struct passwd *pw;
+
+    if (!cache->used[slot] || cache->uid[slot] != uid) {
+        pw = getpwuid(uid);
+        snprintf(cache->name[slot], sizeof(cache->name[slot]), "%s",
+                 pw != NULL ? pw->pw_name : "unknown");
+        cache->uid[slot] = uid;
+        cache->used[slot] = 1;
+    }
+    return cache->name[slot];
+}
+
 static PyObject* psutil_proc_detail_info (PyObject* self, PyObject* args) {
     int idx = 0;
 
@@ -808,7 +858,9 @@ static PyObject* psutil_proc_detail_info (PyObject* self, PyObject* args) {
     PyObject * comm = NULL;
     PyObject * cmdline = NULL;
     PyObject * username = NULL;
-    char name[32] = {0, };
+    struct uid_cache names;
+
+    memset(names.used, 0, sizeof(names.used));
 
     for (idx = 0; idx < ret; idx++) {
         snprintf(pidStr, sizeof(pidStr), "%d", pst[idx].pst_pid);
@@ -820,13 +872,7 @@ static PyObject* psutil_proc_detail_info (PyObject* self, PyObject* args) {
             cmdline = PyUnicode_DecodeFSDefault(pst[idx].pst_cmd);
         }
         
-        struct passwd *pw = getpwuid(pst[idx].pst_uid);
-        if (pw != NULL) {
-            snprintf(name, sizeof(name), pw->pw_name);
-        } else {
-            snprintf(name, sizeof(name), "unknown");
-        }
-        username = PyUnicode_DecodeFSDefault(name);
+        username = PyUnicode_DecodeFSDefault(psutil_uid_name(&names, pst[idx].pst_uid));
 
         py_proc_info = Py_BuildValue(
                 "(iiOOOKKiiiiifKKKKKKKK)",
@@ -881,59 +927,109 @@ static PyObject* psutil_proc_detail_info (PyObject* self, PyObject* args) {
     return py_retdict;
 }
 
+/* The tuple of proc_oneshot_info() / proc_oneshot_all(), see kinfo_proc_map. */
+static PyObject *psutil_build_oneshot(struct pst_status *pst, struct uid_cache *names) {
+    PyObject *cmdline = NULL;
+    PyObject *username = NULL;
+    PyObject *value = NULL;
+    char cmdbuf[1024];
+
+    memset(cmdbuf, 0, sizeof(cmdbuf));
+    if (pstat_getcommandline(cmdbuf, sizeof(cmdbuf) - 1, 1, pst->pst_pid) > 0 && cmdbuf[0] != '\0') {
+        cmdline = PyUnicode_DecodeFSDefault(cmdbuf);
+    } else {
+        cmdline = PyUnicode_DecodeFSDefault(pst->pst_cmd);
+    }
+    username = PyUnicode_DecodeFSDefault(psutil_uid_name(names, pst->pst_uid));
+
+    if (cmdline != NULL && username != NULL) {
+        value = Py_BuildValue(
+                "iiiifKKOOiiiiK",
+                pst->pst_pid,
+                pst->pst_ppid,
+                pst->pst_utime,
+                pst->pst_stime,
+                pst->pst_pctcpu * 100, // / psd.psd_proc_cnt, // cpu
+                pst->pst_rssize,  // * pst.page_size,
+                pst->pst_ioch,
+                cmdline,
+                username,
+                pst->pst_stat,
+                pst->pst_start,
+                pst->pst_inblock,
+                pst->pst_oublock,
+                pst->pst_cptickstotal
+                );
+    }
+    Py_XDECREF(cmdline);
+    Py_XDECREF(username);
+    return value;
+}
+
 static PyObject *psutil_proc_oneshot_info(PyObject *self, PyObject *args) {
     pid_t pid;
+    struct pst_status pst;
+    struct uid_cache names;
 
     if (! PyArg_ParseTuple(args, _Py_PARSE_PID, &pid)){
         PyErr_SetString(PyExc_RuntimeError, "pid error");
         return NULL;
     }
 
-    struct pst_status pst;
-
-    PyObject * cmdline = NULL;
-    PyObject * username = NULL;
-    char name[32] = {0, };
-    char cmdbuf[1024];
-
     if (pstat_getproc(&pst, sizeof(pst), 0, pid) > 0) {
-        memset(cmdbuf, 0, sizeof(cmdbuf));
-        if (pstat_getcommandline(cmdbuf, sizeof(cmdbuf) - 1, 1, pst.pst_pid) > 0 && cmdbuf[0] != '\0') {
-            cmdline = PyUnicode_DecodeFSDefault(cmdbuf);
-        } else {
-            cmdline = PyUnicode_DecodeFSDefault(pst.pst_cmd);
-        }
-        struct passwd *pw = getpwuid(pst.pst_uid);
-        if (pw != NULL) {
-            snprintf(name, sizeof(name), pw->pw_name);
-        } else {
-            snprintf(name, sizeof(name), "unknown");
-        }
-        
-        username = PyUnicode_DecodeFSDefault(name);
-        PyObject *value = Py_BuildValue(
-                "iiiifKKSSiiiiK",
-                pst.pst_pid,
-                pst.pst_ppid,
-                pst.pst_utime,
-                pst.pst_stime,
-                pst.pst_pctcpu * 100, // / psd.psd_proc_cnt, // cpu 
-                pst.pst_rssize,  // * pst.page_size,
-                pst.pst_ioch,
-                cmdline,
-                username,
-                pst.pst_stat,
-                pst.pst_start,
-                pst.pst_inblock,
-                pst.pst_oublock,
-                pst.pst_cptickstotal
-                );
-
-        Py_DECREF(cmdline);
-        Py_DECREF(username);
-        return value;
+        memset(names.used, 0, sizeof(names.used));
+        return psutil_build_oneshot(&pst, &names);
     }
     PyErr_SetString(PyExc_RuntimeError, "pstat_getproc failed");
+    return NULL;
+}
+
+/*
+ * proc_oneshot_info() of every process, as a list, from a single
+ * pstat_getproc() call.
+ */
+static PyObject *psutil_proc_oneshot_all(PyObject *self, PyObject *args) {
+    struct pst_static pst_static;
+    struct pst_status *pst;
+    struct uid_cache names;
+    PyObject *py_retlist = NULL;
+    PyObject *py_info = NULL;
+    int count, idx;
+
+    if (pstat_getstatic(&pst_static, sizeof(pst_static), 1, 0) == -1) {
+        PyErr_SetString(PyExc_RuntimeError, "pstat_getstatic failed");
+        return NULL;
+    }
+    pst = malloc(sizeof(struct pst_status) * pst_static.max_proc);
+    if (pst == NULL)
+        return PyErr_NoMemory();
+
+    count = pstat_getproc(pst, sizeof(struct pst_status), pst_static.max_proc, 0);
+    if (count == -1) {
+        free(pst);
+        PyErr_SetString(PyExc_RuntimeError, "pstat_getproc failed");
+        return NULL;
+    }
+
+    py_retlist = PyList_New(0);
+    if (py_retlist == NULL)
+        goto error;
+    memset(names.used, 0, sizeof(names.used));
+    for (idx = 0; idx < count; idx++) {
+        py_info = psutil_build_oneshot(&pst[idx], &names);
+        if (py_info == NULL)
+            goto error;
+        if (PyList_Append(py_retlist, py_info))
+            goto error;
+        Py_CLEAR(py_info);
+    }
+    free(pst);
+    return py_retlist;
+
+error:
+    Py_XDECREF(py_info);
+    Py_XDECREF(py_retlist);
+    free(pst);
     return NULL;
 }
 
@@ -990,6 +1086,7 @@ PsutilMethods[] = {
     {"total_memory", psutil_total_memory, METH_VARARGS},
     {"virtual_memory", psutil_virtual_memory, METH_VARARGS},
     {"swap_memory", psutil_swap_memory, METH_VARARGS},
+    {"swap_total", psutil_swap_total, METH_VARARGS},
     {"cpu_load", psutil_cpu_load, METH_VARARGS},
     {"boot_time", psutil_boot_time, METH_VARARGS},
     {"fs_io_counters", psutil_fs_io_counters, METH_VARARGS},
@@ -999,6 +1096,7 @@ PsutilMethods[] = {
     {"net_io_counters", psutil_net_io_counters, METH_VARARGS},
     {"check_pid_range", psutil_check_pid_range, METH_VARARGS}, 
     {"proc_oneshot_info", psutil_proc_oneshot_info, METH_VARARGS},
+    {"proc_oneshot_all", psutil_proc_oneshot_all, METH_VARARGS},
     {"proc_disk_io", psutil_proc_disk_io, METH_VARARGS},
     {"proc_create_time", psutil_proc_create_time, METH_VARARGS},
     {"proc_open_file", psutil_proc_open_file, METH_VARARGS},

@@ -2454,6 +2454,14 @@ if hasattr(_psplatform, "proc_detail_info"):
     def proc_detail_info():
         return _psplatform.proc_detail_info()
 
+if hasattr(_psplatform, "proc_oneshot_all"):
+    def proc_oneshot_all():
+        return _psplatform.proc_oneshot_all()
+
+if hasattr(_psplatform, "swap_total"):
+    def swap_total():
+        return _psplatform.swap_total()
+
 if hasattr(_psplatform, "logical_cpu_times"):
     def logical_cpu_times(percpu=True):
         if percpu:

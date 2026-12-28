@@ -770,6 +770,47 @@ error:
 
 
 /*
+ * kstat handle shared by the functions below. kstat_open() reads the header of
+ * every kstat on the host (thousands), so it is done once; after that
+ * kstat_chain_update() only compares the chain id and reads the headers again
+ * when a kstat was added or removed.
+ *
+ * All callers hold the GIL from psutil_kstat_get() to the last use, so the
+ * handle needs no lock. After an error it is dropped and opened again on the
+ * next call, and a forked child opens its own.
+ */
+static kstat_ctl_t *shared_kc = NULL;
+static pid_t shared_kc_pid = 0;
+
+static void
+psutil_kstat_drop(void) {
+    int saved = errno;
+
+    if (shared_kc != NULL) {
+        kstat_close(shared_kc);
+        shared_kc = NULL;
+    }
+    errno = saved;
+}
+
+static kstat_ctl_t *
+psutil_kstat_get(void) {
+    if (shared_kc != NULL
+            && (shared_kc_pid != getpid() || kstat_chain_update(shared_kc) == -1))
+        psutil_kstat_drop();
+    if (shared_kc == NULL) {
+        shared_kc = kstat_open();
+        if (shared_kc != NULL) {
+            shared_kc_pid = getpid();
+            // the agent runs commands; do not leak the descriptor into them
+            (void)fcntl(shared_kc->kc_kd, F_SETFD, FD_CLOEXEC);
+        }
+    }
+    return shared_kc;
+}
+
+
+/*
  * Return system-wide CPU times.
  */
 static PyObject *
@@ -783,7 +824,7 @@ psutil_per_cpu_times(PyObject *self, PyObject *args) {
     if (py_retlist == NULL)
         return NULL;
 
-    kc = kstat_open();
+    kc = psutil_kstat_get();
     if (kc == NULL) {
         PyErr_SetFromErrno(PyExc_OSError);
         goto error;
@@ -808,14 +849,12 @@ psutil_per_cpu_times(PyObject *self, PyObject *args) {
         }
     }
 
-    kstat_close(kc);
     return py_retlist;
 
 error:
     Py_XDECREF(py_cputime);
     Py_DECREF(py_retlist);
-    if (kc != NULL)
-        kstat_close(kc);
+    psutil_kstat_drop();
     return NULL;
 }
 
@@ -833,7 +872,7 @@ psutil_disk_io_counters(PyObject *self, PyObject *args) {
 
     if (py_retdict == NULL)
         return NULL;
-    kc = kstat_open();
+    kc = psutil_kstat_get();
     if (kc == NULL) {
         PyErr_SetFromErrno(PyExc_OSError);;
         goto error;
@@ -843,8 +882,9 @@ psutil_disk_io_counters(PyObject *self, PyObject *args) {
         if (ksp->ks_type == KSTAT_TYPE_IO) {
             if (strcmp(ksp->ks_class, "disk") == 0) {
                 if (kstat_read(kc, ksp, &kio) == -1) {
-                    kstat_close(kc);
-                    return PyErr_SetFromErrno(PyExc_OSError);;
+                    psutil_kstat_drop();
+                    Py_DECREF(py_retdict);
+                    return PyErr_SetFromErrno(PyExc_OSError);
                 }
                 py_disk_info = Py_BuildValue(
                     "(IIKKLLI)",
@@ -866,15 +906,13 @@ psutil_disk_io_counters(PyObject *self, PyObject *args) {
         }
         ksp = ksp->ks_next;
     }
-    kstat_close(kc);
 
     return py_retdict;
 
 error:
     Py_XDECREF(py_disk_info);
     Py_DECREF(py_retdict);
-    if (kc != NULL)
-        kstat_close(kc);
+    psutil_kstat_drop();
     return NULL;
 }
 
@@ -1036,7 +1074,7 @@ psutil_net_io_counters(PyObject *self, PyObject *args) {
 
     if (py_retdict == NULL)
         return NULL;
-    kc = kstat_open();
+    kc = psutil_kstat_get();
     if (kc == NULL)
         goto error;
 
@@ -1119,15 +1157,13 @@ next:
         ksp = ksp->ks_next;
     }
 
-    kstat_close(kc);
     close(sock);
     return py_retdict;
 
 error:
     Py_XDECREF(py_ifc_info);
     Py_DECREF(py_retdict);
-    if (kc != NULL)
-        kstat_close(kc);
+    psutil_kstat_drop();
     if (sock != -1) {
         close(sock);
     }
@@ -1479,7 +1515,7 @@ psutil_cpu_count_cores(PyObject *self, PyObject *args) {
     kstat_t *ksp;
     int ncpus = 0;
 
-    kc = kstat_open();
+    kc = psutil_kstat_get();
     if (kc == NULL)
         goto error;
     ksp = kstat_lookup(kc, "cpu_info", -1, NULL);
@@ -1494,7 +1530,6 @@ psutil_cpu_count_cores(PyObject *self, PyObject *args) {
         ncpus += 1;
     }
 
-    kstat_close(kc);
     if (ncpus > 0)
         return Py_BuildValue("i", ncpus);
     else
@@ -1502,8 +1537,7 @@ psutil_cpu_count_cores(PyObject *self, PyObject *args) {
 
 error:
     // mimic os.cpu_count()
-    if (kc != NULL)
-        kstat_close(kc);
+    psutil_kstat_drop();
     Py_RETURN_NONE;
 }
 
@@ -1530,7 +1564,7 @@ psutil_net_if_stats(PyObject* self, PyObject* args) {
 
     if (py_retdict == NULL)
         return NULL;
-    kc = kstat_open();
+    kc = psutil_kstat_get();
     if (kc == NULL)
         goto error;
     sock = socket(AF_INET, SOCK_DGRAM, 0);
@@ -1603,7 +1637,6 @@ psutil_net_if_stats(PyObject* self, PyObject* args) {
     }
 
     close(sock);
-    kstat_close(kc);
     return py_retdict;
 
 error:
@@ -1612,8 +1645,7 @@ error:
     Py_DECREF(py_retdict);
     if (sock != -1)
         close(sock);
-    if (kc != NULL)
-        kstat_close(kc);
+    psutil_kstat_drop();
     PyErr_SetFromErrno(PyExc_OSError);
     return NULL;
 }
@@ -1632,7 +1664,7 @@ psutil_cpu_stats(PyObject *self, PyObject *args) {
     unsigned int traps = 0;
     unsigned int syscalls = 0;
 
-    kc = kstat_open();
+    kc = psutil_kstat_get();
     if (kc == NULL) {
         PyErr_SetFromErrno(PyExc_OSError);
         goto error;
@@ -1652,13 +1684,11 @@ psutil_cpu_stats(PyObject *self, PyObject *args) {
         }
     }
 
-    kstat_close(kc);
     return Py_BuildValue(
         "IIII", ctx_switches, interrupts, syscalls, traps);
 
 error:
-    if (kc != NULL)
-        kstat_close(kc);
+    psutil_kstat_drop();
     return NULL;
 }
 
@@ -1711,6 +1741,36 @@ static PyObject* psutil_proc_total_info (PyObject* self, PyObject* args) {
     return Py_BuildValue("(iii)", total_processes, total_threads, defunct_processes);
 }
 
+/*
+ * uid -> user name cache for one process scan. getpwuid() is a name service
+ * lookup and most processes share a few uids. It lives on the caller's stack,
+ * so a changed user shows up on the next scan. NULL: no such user.
+ */
+#define UID_CACHE_SIZE 64
+struct uid_cache {
+    int state[UID_CACHE_SIZE];  // 0 empty, 1 name, 2 no such user
+    uid_t uid[UID_CACHE_SIZE];
+    char name[UID_CACHE_SIZE][64];
+};
+
+static const char *
+psutil_uid_name(struct uid_cache *cache, uid_t uid) {
+    unsigned int slot = (unsigned int)uid % UID_CACHE_SIZE;
+    struct passwd *pw;
+
+    if (cache->state[slot] == 0 || cache->uid[slot] != uid) {
+        pw = getpwuid(uid);
+        // longer than the slot: not cached, returned as is
+        if (pw != NULL && strlen(pw->pw_name) >= sizeof(cache->name[slot]))
+            return pw->pw_name;
+        cache->uid[slot] = uid;
+        cache->state[slot] = pw != NULL ? 1 : 2;
+        if (pw != NULL)
+            strcpy(cache->name[slot], pw->pw_name);
+    }
+    return cache->state[slot] == 1 ? cache->name[slot] : NULL;
+}
+
 static PyObject* psutil_proc_detail_info (PyObject* self, PyObject* args) {
     DIR* proc_dir;
     struct dirent* entry;
@@ -1721,7 +1781,8 @@ static PyObject* psutil_proc_detail_info (PyObject* self, PyObject* args) {
     psinfo_t info;
     pstatus_t status;
     prusage_t usage;
-    struct passwd *pw;
+    const char *user_name;
+    struct uid_cache names;
 
     PyObject *py_retdict = PyDict_New();
     PyObject *py_proc_info = NULL;
@@ -1738,6 +1799,7 @@ static PyObject* psutil_proc_detail_info (PyObject* self, PyObject* args) {
         PyErr_SetFromErrno(PyExc_OSError);
         return NULL;
     }
+    memset(names.state, 0, sizeof(names.state));
 
     while ((entry = readdir(proc_dir)) != NULL) {
         if (!isdigit(entry->d_name[0])) {
@@ -1818,15 +1880,15 @@ static PyObject* psutil_proc_detail_info (PyObject* self, PyObject* args) {
             continue;
         }
 
-        pw = getpwuid((int)info.pr_euid);
-        if (pw == NULL) {
+        user_name = psutil_uid_name(&names, info.pr_euid);
+        if (user_name == NULL) {
             Py_XDECREF(py_exe);
             Py_XDECREF(py_name);
             Py_XDECREF(py_args);
             continue;
         }
 
-        py_username = PyUnicode_DecodeFSDefault(pw->pw_name); // username
+        py_username = PyUnicode_DecodeFSDefault(user_name); // username
         if (!py_username) {
             Py_XDECREF(py_exe);
             Py_XDECREF(py_name);
