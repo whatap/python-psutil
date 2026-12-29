@@ -649,12 +649,9 @@ static PyObject *psutil_net_io_counters(PyObject *self, PyObject *args) {
         return NULL;
     }
 
-    /* Prefer the number of entries the call reports over ifNumber. The clamp is
-       a no-op if ret is not an entry count on this release, while calloc() above
-       keeps unfilled slots zeroed either way. */
-    if (ret >= 0 && ret < count) {
-        count = ret;
-    }
+    /* get_physical_stat() returns 0 on success, not an entry count (checked on
+       HP-UX 11.23 IA and PA), so ret must not limit the loop. Slots it did not
+       fill stay zeroed by calloc() and are skipped below. */
 
     int i = 0;
     
