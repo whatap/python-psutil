@@ -1228,11 +1228,13 @@ static PyObject* psutil_proc_detail_info(PyObject* self, PyObject* args) {
                     Py_DECREF(py_uid_key);
                     continue;
                 }
+                /* The cache takes its own reference; ours goes to the tuple. */
+                if (PyDict_SetItem(py_username_cache, py_uid_key, py_username) < 0)
+                    PyErr_Clear();
+            } else {
                 Py_INCREF(py_username);
-                PyDict_SetItem(py_username_cache, py_uid_key, py_username);
             }
             Py_DECREF(py_uid_key);
-            Py_INCREF(py_username);
             PyObject *py_proc_info = PyTuple_New(15);
             if (!py_proc_info) {
                 Py_DECREF(py_name);
