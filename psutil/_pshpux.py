@@ -498,4 +498,10 @@ def proc_detail_info():
     ret = cext.proc_detail_info()
     return ret
 
+def proc_oneshot_all():
+    """proc_oneshot_info() tuples (see kinfo_proc_map) of every process."""
+    return cext.proc_oneshot_all()
 
+def swap_total():
+    """(total, free) bytes of the "total" line of `swapinfo -t`."""
+    return cext.swap_total()
